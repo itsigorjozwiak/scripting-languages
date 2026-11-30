@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Igor Jóźwiak
+
+if [[ $# -ne 5 ]]; then
+    printf 'Usage: %s TASKS WORKERS COUNTER_FILE LOG_FILE OPERATION_FILE\n' "$0" >&2
+    exit 1
+fi
+
+tasks_file="$1"
+workers="$2"
+counter_file="$3"
+log_file="$4"
+operation_file="$5"
+
+if [[ ! -r "$tasks_file" ]]; then
+    printf 'Error: Cannot read tasks file: %s\n' "$tasks_file" >&2
+    exit 1
+fi
+
+if [[ ! "$workers" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'Error: WORKERS must be a positive integer\n' >&2
+    exit 1
+fi
+
+if [[ ! -r "$operation_file" ]]; then
+    printf 'Error: Cannot read operation file: %s\n' "$operation_file" >&2
+    exit 1
+fi
+
+if [[ "$operation_file" != */* ]]; then
+    operation_file="./$operation_file"
+fi
+
+if ! source "$operation_file" >&2; then
+    printf 'Error: Failed to source operation file: %s\n' "$operation_file" >&2
+    exit 1
+fi
+
+if ! declare -F calculate_counter >/dev/null; then
+    printf 'Error: Function calculate_counter is not defined\n' >&2
+    exit 1
+fi
+
+fifo=""
+read_lock=""
+pids=()
+
+cleanup() {
+    local status=$?
+    trap - EXIT INT TERM HUP
+    exec 3>&- 2>/dev/null || true
+    if ((${#pids[@]} > 0)); then
+        kill "${pids[@]}" 2>/dev/null || true
+        wait "${pids[@]}" 2>/dev/null || true
+    fi
+    [[ -n "$fifo" ]] && rm -f -- "$fifo"
+    [[ -n "$read_lock" ]] && rm -f -- "$read_lock"
+    exit "$status"
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+fifo=$(mktemp -u ./fifo.XXXXXX) || exit 1
+mkfifo "$fifo" || exit 1
+read_lock=$(mktemp ./lock.XXXXXX) || exit 1
+
+worker() {
+    local line read_status task_id value old new tmp=""
+
+    cleanup_worker() {
+        [[ -n "$tmp" ]] && rm -f -- "$tmp"
+    }
+    trap cleanup_worker EXIT
+    trap 'exit 143' INT TERM HUP
+
+    exec 4<"$fifo" || exit 1
+    exec 8>"$read_lock" || exit 1
+
+    while true; do
+        flock 8 || exit 1
+        IFS= read -r line <&4
+        read_status=$?
+        flock -u 8 || exit 1
+
+        ((read_status == 0)) || break
+        [[ "$line" == "STOP" ]] && break
+
+        task_id=${line%%$'\t'*}
+        value=${line#*$'\t'}
+
+        {
+            flock 9 || exit 1
+
+            if [[ -f "$counter_file" ]]; then
+                old=$(<"$counter_file")
+                [[ -z "$old" ]] && old=0
+            else
+                old=0
+            fi
+
+            new=$(calculate_counter "$old" "$value") || exit 1
+
+            tmp=$(mktemp "${counter_file}.tmp.XXXXXX") || exit 1
+            printf '%s\n' "$new" > "$tmp" || exit 1
+            mv -- "$tmp" "$counter_file" || exit 1
+            tmp=""
+
+            printf '%s\t%s\t%s\t%s\t%s\n' "$BASHPID" "$task_id" "$value" "$old" "$new" >> "$log_file" || exit 1
+        } 9>"${counter_file}.lock" || exit 1
+    done
+
+    exec 4<&-
+    exec 8>&-
+}
+
+for ((i = 0; i < workers; i++)); do
+    worker &
+    pids+=("$!")
+done
+
+exec 3>"$fifo" || exit 1
+sleep 0.02
+
+task_id=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" ]] && continue
+    printf '%s\t%s\n' "$task_id" "$line" >&3 || exit 1
+    task_id=$((task_id + 1))
+done < "$tasks_file"
+
+for ((i = 0; i < workers; i++)); do
+    printf 'STOP\n' >&3 || exit 1
+done
+
+exec 3>&-
+
+exit_code=0
+for pid in "${pids[@]}"; do
+    if ! wait "$pid"; then
+        exit_code=1
+    fi
+done
+pids=()
+
+exit "$exit_code"
