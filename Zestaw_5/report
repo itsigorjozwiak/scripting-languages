@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Igor Jóźwiak
+
+export LC_ALL=C
+
+if [[ $# -ne 2 ]]; then
+    echo "Usage: $0 WYNIKI_TSV KONFIG_JSON" >&2
+    exit 1
+fi
+
+tsv_file="$1"
+config_file="$2"
+
+if [[ ! -r "$tsv_file" || ! -r "$config_file" ]]; then
+    echo "Error: Cannot read input file" >&2
+    exit 1
+fi
+
+if ! threshold=$(jq -er '.passing_score | numbers' "$config_file" 2>/dev/null); then
+    echo "Error: Invalid passing_score in JSON" >&2
+    exit 1
+fi
+
+if ! jq -e '.groups | arrays' "$config_file" >/dev/null 2>&1; then
+    echo "Error: Invalid groups array in JSON" >&2
+    exit 1
+fi
+
+first=1
+jq -r '.groups[]' "$config_file" | while IFS= read -r group; do
+    if [[ $first -eq 0 ]]; then
+        printf '\n'
+    fi
+    first=0
+
+    awk -F '\t' -v grp="$group" -v limit="$threshold" '
+        BEGIN {
+            limit += 0
+        }
+        NF >= 3 && $1 == grp {
+            count[$1]++
+            total[$1] += $3
+        }
+        NF >= 3 && $1 == grp && $3 >= limit {
+            passed[$1]++
+        }
+        NF >= 3 && $1 == grp && $3 < limit {
+            failed[$1]++
+        }
+        END {
+            c = count[grp] + 0
+            p = passed[grp] + 0
+            f = failed[grp] + 0
+            avg = (c > 0) ? total[grp] / c : 0
+            printf "Group %s:\n", grp
+            printf "Students: %d\n", c
+            printf "Passed: %d\n", p
+            printf "Failed: %d\n", f
+            printf "Average: %.2f\n", avg
+        }
+    ' "$tsv_file"
+done
