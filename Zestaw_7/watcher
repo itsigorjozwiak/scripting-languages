@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Igor Jóźwiak
+
+if [ "$#" -ne 2 ]; then
+    printf 'Użycie: %s DIR COUNT\n' "$0" >&2
+    exit 1
+fi
+
+dir=$1
+count=$2
+
+if [ ! -d "$dir" ]; then
+    printf 'Błąd: %s nie jest katalogiem\n' "$dir" >&2
+    exit 1
+fi
+
+if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+    printf 'Błąd: COUNT musi być nieujemną liczbą całkowitą\n' "$dir" >&2
+    exit 1
+fi
+
+if [ "$count" -eq 0 ]; then
+    exit 0
+fi
+
+inotify_pid=""
+
+cleanup() {
+    if [ -n "$inotify_pid" ]; then
+        kill "$inotify_pid" 2>/dev/null || true
+        wait "$inotify_pid" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
+coproc inotifywait -m -q -e close_write -e moved_to -e delete_self --format '%e/%f' "$dir"
+inotify_pid=$COPROC_PID
+
+declare -A last=()
+reported=0
+
+while IFS= read -r -u "${COPROC[0]}" line; do
+    ev=${line%%/*}
+    name=${line#*/}
+
+    if [[ ",$ev," == *",DELETE_SELF,"* ]]; then
+        printf 'Błąd: obserwowany katalog %s został usunięty\n' "$dir" >&2
+        exit 2
+    fi
+
+    plik="$dir/$name"
+
+    if [ ! -f "$plik" ]; then
+        continue
+    fi
+
+    hex_name=$(printf '%s' "$name" | od -An -tx1 | tr -d ' \n')
+
+    size=$(stat -c '%s' -- "$plik" 2>/dev/null) || continue
+    { md5_line=$(md5sum < "$plik"); } 2>/dev/null || continue
+    md5=${md5_line%% *}
+
+    if [ -z "$size" ] || [ -z "$md5" ]; then
+        continue
+    fi
+
+    if [ "${last[$hex_name]-}" = "$md5" ]; then
+        continue
+    fi
+    last[$hex_name]=$md5
+
+    printf '%s\t%s\t%s\n' "$hex_name" "$size" "$md5"
+
+    reported=$((reported + 1))
+    if [ "$reported" -ge "$count" ]; then
+        exit 0
+    fi
+done
+
+printf 'Błąd: program inotifywait zakończył działanie nieoczekiwanie\n' >&2
+exit 1
